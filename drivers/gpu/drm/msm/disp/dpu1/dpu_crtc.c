@@ -11,6 +11,7 @@
 #include <linux/debugfs.h>
 #include <linux/ktime.h>
 #include <linux/bits.h>
+#include <linux/pm_runtime.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
@@ -187,13 +188,57 @@ cleanup:
 
 static u32 dpu_crtc_get_vblank_counter(struct drm_crtc *crtc)
 {
-	struct drm_encoder *encoder = get_encoder_from_crtc(crtc);
-	if (!encoder) {
-		DRM_ERROR("no encoder found for crtc %d\n", crtc->index);
-		return 0;
-	}
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+	struct drm_encoder *encoder;
+	u32 count = 0;
+	int rpm;
 
-	return dpu_encoder_get_vsync_count(encoder);
+	if (!dpu_kms || !dpu_kms->pdev)
+		return 0;
+
+	rpm = pm_runtime_get_if_in_use(&dpu_kms->pdev->dev);
+	if (!rpm)
+		return 0;
+
+	encoder = get_encoder_from_crtc(crtc);
+	if (!encoder)
+		DRM_ERROR("no encoder found for crtc %d\n", crtc->index);
+	else
+		count = dpu_encoder_get_vsync_count(encoder);
+
+	if (rpm > 0)
+		pm_runtime_put(&dpu_kms->pdev->dev);
+
+	return count;
+}
+
+static bool dpu_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
+					  int *max_error,
+					  ktime_t *vblank_time,
+					  bool in_vblank_irq)
+{
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+	bool ret = false;
+	int rpm;
+
+	if (!dpu_kms || !dpu_kms->pdev || !drm_dev_has_vblank(crtc->dev) ||
+	    drm_crtc_index(crtc) >= crtc->dev->num_crtcs)
+		return false;
+
+	rpm = pm_runtime_get_if_in_use(&dpu_kms->pdev->dev);
+	if (!rpm)
+		return false;
+
+	if (drm_crtc_vblank_crtc(crtc)->hwmode.crtc_clock)
+		ret = drm_crtc_vblank_helper_get_vblank_timestamp(crtc,
+								  max_error,
+								  vblank_time,
+								  in_vblank_irq);
+
+	if (rpm > 0)
+		pm_runtime_put(&dpu_kms->pdev->dev);
+
+	return ret;
 }
 
 static int dpu_crtc_get_lm_crc(struct drm_crtc *crtc,
@@ -1857,7 +1902,7 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.set_crc_source = dpu_crtc_set_crc_source,
 	.enable_vblank  = msm_crtc_enable_vblank,
 	.disable_vblank = msm_crtc_disable_vblank,
-	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
+	.get_vblank_timestamp = dpu_crtc_get_vblank_timestamp,
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
 };
 

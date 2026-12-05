@@ -59,9 +59,32 @@ static void unlock_crtcs(struct msm_kms *kms, unsigned int crtc_mask)
 		mutex_unlock(&kms->commit_lock[drm_crtc_index(crtc)]);
 }
 
+static void msm_atomic_abort_commit(struct drm_device *dev,
+				    struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&dev->event_lock, flags);
+		if (new_crtc_state->event) {
+			drm_crtc_send_vblank_event(crtc, new_crtc_state->event);
+			new_crtc_state->event = NULL;
+		}
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+	}
+
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
 static void msm_atomic_async_commit(struct msm_kms *kms, int crtc_idx)
 {
 	unsigned crtc_mask = BIT(crtc_idx);
+	int ret;
 
 	trace_msm_atomic_async_commit_start(crtc_mask);
 
@@ -74,7 +97,12 @@ static void msm_atomic_async_commit(struct msm_kms *kms, int crtc_idx)
 
 	kms->pending_crtc_mask &= ~crtc_mask;
 
-	kms->funcs->enable_commit(kms);
+	ret = kms->funcs->enable_commit(kms);
+	if (ret) {
+		drm_err(kms->dev, "failed to enable async commit: %d\n", ret);
+		unlock_crtcs(kms, crtc_mask);
+		goto out;
+	}
 
 	vblank_get(kms, crtc_mask);
 
@@ -305,10 +333,17 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
 	bool seamless = msm_atomic_is_seamless_mode_switch(state);
+	int ret;
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
 
-	kms->funcs->enable_commit(kms);
+	ret = kms->funcs->enable_commit(kms);
+	if (ret) {
+		drm_err(dev, "failed to enable commit: %d\n", ret);
+		msm_atomic_abort_commit(dev, state);
+		trace_msm_atomic_commit_tail_finish(async, crtc_mask);
+		return;
+	}
 
 	/*
 	 * Ensure any previous (potentially async) commit has
