@@ -11,6 +11,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/pm_runtime.h>
+#include <linux/spinlock.h>
 
 #include <dt-bindings/clock/qcom,sm8550-dispcc.h>
 
@@ -87,6 +88,239 @@ static struct alpha_pll_config disp_cc_pll0_config = {
 	.user_ctl_hi_val = 0x00000005,
 };
 
+#define DISP_CC_PLL_MODE_OUTCTRL	BIT(0)
+#define DISP_CC_PLL_MODE_RESET_N	BIT(2)
+#define DISP_CC_PLL_USER_CTL_OUT_MASK	0x7
+#define DISP_CC_PLL_OPMODE_STANDBY	0x0
+
+struct disp_cc_pll0_state {
+	bool valid;
+	bool restore_pending;
+	u32 l_val;
+	u32 alpha_val;
+	u32 user_ctl;
+	u32 user_ctl_u;
+	u32 config_ctl;
+	u32 config_ctl_u;
+	u32 config_ctl_u1;
+	u32 test_ctl;
+	u32 test_ctl_u;
+	u32 test_ctl_u1;
+	u32 test_ctl_u2;
+};
+
+static DEFINE_SPINLOCK(disp_cc_pll0_state_lock);
+static struct disp_cc_pll0_state disp_cc_pll0_saved;
+
+static inline struct clk_alpha_pll *disp_cc_hw_to_alpha_pll(struct clk_hw *hw)
+{
+	return container_of(to_clk_regmap(hw), struct clk_alpha_pll, clkr);
+}
+
+static void disp_cc_pll0_save(struct clk_alpha_pll *pll, struct regmap *regmap)
+{
+	struct disp_cc_pll0_state s = { .valid = true };
+	unsigned long flags;
+
+	if (regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], &s.l_val) || !s.l_val)
+		return;
+
+	if (regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_ALPHA_VAL], &s.alpha_val) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_USER_CTL], &s.user_ctl) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_USER_CTL_U], &s.user_ctl_u) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL], &s.config_ctl) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL_U], &s.config_ctl_u) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL_U1], &s.config_ctl_u1) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL], &s.test_ctl) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL_U], &s.test_ctl_u) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL_U1], &s.test_ctl_u1) ||
+	    regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL_U2], &s.test_ctl_u2))
+		return;
+
+	/* Keep PLL outputs disabled when restoring before lock */
+	s.user_ctl &= ~DISP_CC_PLL_USER_CTL_OUT_MASK;
+
+	spin_lock_irqsave(&disp_cc_pll0_state_lock, flags);
+	disp_cc_pll0_saved = s;
+	spin_unlock_irqrestore(&disp_cc_pll0_state_lock, flags);
+}
+
+static int disp_cc_pll0_restore_if_lost(struct clk_alpha_pll *pll, struct regmap *regmap)
+{
+	struct disp_cc_pll0_state s;
+	unsigned long flags;
+	u32 cur_l = 0;
+	int ret;
+
+	spin_lock_irqsave(&disp_cc_pll0_state_lock, flags);
+	s = disp_cc_pll0_saved;
+	spin_unlock_irqrestore(&disp_cc_pll0_state_lock, flags);
+
+	if (!s.valid)
+		return 0;
+
+	ret = regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], &cur_l);
+	if (ret)
+		return ret;
+
+	if (cur_l && !s.restore_pending)
+		return 0;
+
+	/* Mark restore in progress so any partial failure can be retried cleanly */
+	spin_lock_irqsave(&disp_cc_pll0_state_lock, flags);
+	disp_cc_pll0_saved.restore_pending = true;
+	spin_unlock_irqrestore(&disp_cc_pll0_state_lock, flags);
+
+	/* Ensure PLL is in STANDBY with outputs disabled and reset asserted while restoring */
+	ret = regmap_update_bits(regmap, pll->offset,
+				 DISP_CC_PLL_MODE_OUTCTRL | DISP_CC_PLL_MODE_RESET_N, 0);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_OPMODE],
+			   DISP_CC_PLL_OPMODE_STANDBY);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_ALPHA_VAL], s.alpha_val);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL], s.config_ctl);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL_U], s.config_ctl_u);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_CONFIG_CTL_U1], s.config_ctl_u1);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_USER_CTL], s.user_ctl);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_USER_CTL_U], s.user_ctl_u);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL], s.test_ctl);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL_U], s.test_ctl_u);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL_U1], s.test_ctl_u1);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_TEST_CTL_U2], s.test_ctl_u2);
+	if (ret)
+		goto err_restore;
+
+	/* Restore MDP clock gating bit cleared by MMCX power collapse */
+	ret = regmap_update_bits(regmap, DISP_CC_MISC_CMD, 0x10, 0x10);
+	if (ret)
+		goto err_restore;
+
+	/* Write L_VAL last so an aborted restore also leaves L_VAL == 0 whenever possible */
+	ret = regmap_write(regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], s.l_val);
+	if (ret)
+		goto err_restore;
+
+	spin_lock_irqsave(&disp_cc_pll0_state_lock, flags);
+	disp_cc_pll0_saved.restore_pending = false;
+	spin_unlock_irqrestore(&disp_cc_pll0_state_lock, flags);
+
+	pr_info("disp_cc_pll0: restored config after power collapse (L=0x%08x ALPHA=0x%08x)\n",
+		s.l_val, s.alpha_val);
+	return 0;
+
+err_restore:
+	pr_err("disp_cc_pll0: failed to restore config: %d\n", ret);
+	return ret;
+}
+
+static int disp_cc_pll0_prepare(struct clk_hw *hw)
+{
+	struct clk_alpha_pll *pll = disp_cc_hw_to_alpha_pll(hw);
+	int ret;
+
+	ret = disp_cc_pll0_restore_if_lost(pll, pll->clkr.regmap);
+	if (ret)
+		return ret;
+
+	return clk_alpha_pll_reset_lucid_ole_ops.prepare(hw);
+}
+
+static int disp_cc_pll0_enable(struct clk_hw *hw)
+{
+	struct clk_alpha_pll *pll = disp_cc_hw_to_alpha_pll(hw);
+	int ret;
+
+	ret = disp_cc_pll0_restore_if_lost(pll, pll->clkr.regmap);
+	if (ret)
+		return ret;
+
+	return clk_alpha_pll_reset_lucid_ole_ops.enable(hw);
+}
+
+static void disp_cc_pll0_disable(struct clk_hw *hw)
+{
+	struct clk_alpha_pll *pll = disp_cc_hw_to_alpha_pll(hw);
+
+	disp_cc_pll0_save(pll, pll->clkr.regmap);
+	clk_alpha_pll_reset_lucid_ole_ops.disable(hw);
+}
+
+static int disp_cc_pll0_is_enabled(struct clk_hw *hw)
+{
+	return clk_alpha_pll_reset_lucid_ole_ops.is_enabled(hw);
+}
+
+static unsigned long disp_cc_pll0_recalc_rate(struct clk_hw *hw,
+					      unsigned long parent_rate)
+{
+	return clk_alpha_pll_reset_lucid_ole_ops.recalc_rate(hw, parent_rate);
+}
+
+static int disp_cc_pll0_determine_rate(struct clk_hw *hw,
+				       struct clk_rate_request *req)
+{
+	return clk_alpha_pll_reset_lucid_ole_ops.determine_rate(hw, req);
+}
+
+static int disp_cc_pll0_set_rate(struct clk_hw *hw, unsigned long rate,
+				 unsigned long prate)
+{
+	struct clk_alpha_pll *pll = disp_cc_hw_to_alpha_pll(hw);
+	int ret;
+
+	ret = disp_cc_pll0_restore_if_lost(pll, pll->clkr.regmap);
+	if (ret)
+		return ret;
+
+	ret = clk_alpha_pll_reset_lucid_ole_ops.set_rate(hw, rate, prate);
+	if (!ret)
+		disp_cc_pll0_save(pll, pll->clkr.regmap);
+
+	return ret;
+}
+
+static const struct clk_ops disp_cc_pll0_ops = {
+	.prepare = disp_cc_pll0_prepare,
+	.enable = disp_cc_pll0_enable,
+	.disable = disp_cc_pll0_disable,
+	.is_enabled = disp_cc_pll0_is_enabled,
+	.recalc_rate = disp_cc_pll0_recalc_rate,
+	.determine_rate = disp_cc_pll0_determine_rate,
+	.set_rate = disp_cc_pll0_set_rate,
+};
+
 static struct clk_alpha_pll disp_cc_pll0 = {
 	.offset = 0x0,
 	.vco_table = lucid_ole_vco,
@@ -99,7 +333,7 @@ static struct clk_alpha_pll disp_cc_pll0 = {
 				.index = DT_BI_TCXO,
 			},
 			.num_parents = 1,
-			.ops = &clk_alpha_pll_reset_lucid_ole_ops,
+			.ops = &disp_cc_pll0_ops,
 		},
 	},
 };
@@ -1796,6 +2030,7 @@ static int disp_cc_sm8550_probe(struct platform_device *pdev)
 	}
 
 	clk_lucid_ole_pll_configure(&disp_cc_pll0, regmap, &disp_cc_pll0_config);
+	disp_cc_pll0_save(&disp_cc_pll0, regmap);
 	clk_lucid_ole_pll_configure(&disp_cc_pll1, regmap, &disp_cc_pll1_config);
 
 	/* Enable clock gating for MDP clocks */
