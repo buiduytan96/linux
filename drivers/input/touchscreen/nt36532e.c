@@ -719,6 +719,29 @@ static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 	input_sync(ts->input);
 }
 
+static bool nvt_is_empty_boot_event(const u8 *d)
+{
+	int i;
+
+	/*
+	 * Right after firmware start/resume, the controller can leave the touch
+	 * buffer initialized to empty 0xff slots with a zero checksum byte until
+	 * the first real frame arrives.
+	 */
+	if (d[NVT_POINT_CSUM_INDEX] != 0)
+		return false;
+
+	for (i = 0; i < NVT_MAX_TOUCHES; i++) {
+		int pos = 1 + i * 6;
+
+		if (d[pos] != 0xff || d[pos + 1] || d[pos + 2] ||
+		    d[pos + 3] || d[pos + 4] || d[pos + 5])
+			return false;
+	}
+
+	return true;
+}
+
 static void nvt_process_event(struct nt36532e *ts)
 {
 	const u8 *d = ts->last_event;
@@ -732,6 +755,8 @@ static void nvt_process_event(struct nt36532e *ts)
 	}
 	if (nvt_point_checksum(d)) {
 		nvt_report_touch(ts, d);
+	} else if (nvt_is_empty_boot_event(d)) {
+		ts->boot_events++;
 	} else {
 		ts->checksum_errors++;
 		if (ts->checksum_errors <= 3)
