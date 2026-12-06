@@ -982,7 +982,8 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 	}
 
 	active_corner = max(this_active_corner, peer_active_corner);
-	active_corner = max(active_corner, pd->floor_corner);
+	if (active_corner)
+		active_corner = max(active_corner, pd->floor_corner);
 
 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
 				 active_corner > pd->active_corner);
@@ -1000,7 +1001,8 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 			return ret;
 
 		sleep_corner = max(this_sleep_corner, peer_sleep_corner);
-		sleep_corner = max(sleep_corner, pd->floor_corner);
+		if (sleep_corner)
+			sleep_corner = max(sleep_corner, pd->floor_corner);
 
 		return rpmhpd_send_corner(pd, RPMH_SLEEP_STATE, sleep_corner,
 					  false);
