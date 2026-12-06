@@ -1567,6 +1567,33 @@
 		};
 	};
 
+	qup_uart14_sleep: qup-uart14-sleep-state {
+		cts-pins {
+			pins = "gpio24";
+			function = "gpio";
+			bias-bus-hold;
+		};
+
+		rts-pins {
+			/* Pull RTS low so WCN7850 can signal RX wake during sleep */
+			pins = "gpio25";
+			function = "gpio";
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio26";
+			function = "gpio";
+			bias-pull-up;
+		};
+
+		rx-pins {
+			pins = "gpio27";
+			function = "gpio";
+			bias-pull-up;
+		};
+	};
+
 	ts_default: ts-default-state {
 		pins = "gpio162";
 		function = "gpio";
@@ -1583,6 +1610,13 @@
 	};
 };
 &uart14 {
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 461 IRQ_TYPE_LEVEL_HIGH 0>,
+			      <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
+
+	pinctrl-1 = <&qup_uart14_sleep>;
+	pinctrl-names = "default", "sleep";
+
 	status = "okay";
 
 	bluetooth {
