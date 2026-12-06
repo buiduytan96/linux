@@ -37,6 +37,7 @@
 #include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
+#include <linux/completion.h>
 #include <linux/io.h>
 #include <linux/resource_ext.h>
 #include <linux/msi_api.h>
@@ -656,6 +657,8 @@ struct pci_host_bridge {
 	int (*reset_root_port)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	void		*release_data;
 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
+	bool		async_resume_pending;
+	struct completion async_resume_done;
 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
 	unsigned int	no_inc_mrrs:1;		/* No Increase MRRS */
 	unsigned int	native_aer:1;		/* OS may use PCIe AER */
@@ -698,6 +701,7 @@ struct pci_host_bridge *devm_pci_alloc_host_bridge(struct device *dev,
 void pci_free_host_bridge(struct pci_host_bridge *bridge);
 struct device *pci_get_host_bridge_device(struct pci_dev *dev);
 struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *bus);
+void pci_host_finish_async_resume(struct pci_host_bridge *bridge);
 
 void pci_set_host_bridge_release(struct pci_host_bridge *bridge,
 				 void (*release_fn)(struct pci_host_bridge *),

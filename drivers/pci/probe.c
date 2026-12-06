@@ -661,6 +661,8 @@ static void pci_init_host_bridge(struct pci_host_bridge *bridge)
 	INIT_LIST_HEAD(&bridge->windows);
 	INIT_LIST_HEAD(&bridge->dma_ranges);
 	INIT_LIST_HEAD(&bridge->ports);
+	init_completion(&bridge->async_resume_done);
+	complete_all(&bridge->async_resume_done);
 
 	/*
 	 * We assume we can manage these PCIe features.  Some systems may
