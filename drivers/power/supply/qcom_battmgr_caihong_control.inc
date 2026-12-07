@@ -29,7 +29,7 @@ static bool qcom_battmgr_caihong_charge_requested(struct qcom_battmgr *battmgr)
 {
 	return battmgr->oneplus_charge_behaviour ==
 		POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE ||
-		battmgr->oneplus_charge_suspended || battmgr->oneplus_charge_latched;
+		battmgr->oneplus_charge_latched;
 }
 
 static int qcom_battmgr_caihong_charge_apply_locked(struct qcom_battmgr *battmgr)
@@ -347,12 +347,11 @@ static ssize_t oneplus_charge_control_status_show(struct device *dev,
 {
 	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "inhibited=%u applied=%u pending=%u latched=%u suspended=%u raw_soc=%u last_rc=%d\n",
+	return sysfs_emit(buf, "inhibited=%u applied=%u pending=%u latched=%u raw_soc=%u last_rc=%d\n",
 		READ_ONCE(battmgr->oneplus_charge_inhibit),
 		READ_ONCE(battmgr->oneplus_charge_applied),
 		READ_ONCE(battmgr->oneplus_charge_verify_pending),
 		READ_ONCE(battmgr->oneplus_charge_latched),
-		READ_ONCE(battmgr->oneplus_charge_suspended),
 		READ_ONCE(battmgr->status.percent),
 		READ_ONCE(battmgr->oneplus_charge_last_rc));
 }
@@ -380,11 +379,8 @@ static int qcom_battmgr_caihong_charge_suspend(struct qcom_battmgr *battmgr)
 		mutex_unlock(&battmgr->oneplus_charge_lock);
 		return -EBUSY;
 	}
-	battmgr->oneplus_charge_suspended = true;
 	ret = qcom_battmgr_caihong_charge_apply_locked(battmgr);
 	battmgr->oneplus_charge_last_rc = ret;
-	if (ret)
-		battmgr->oneplus_charge_suspended = false;
 	mutex_unlock(&battmgr->oneplus_lock);
 	mutex_unlock(&battmgr->oneplus_charge_lock);
 	if (ret)
@@ -394,10 +390,8 @@ static int qcom_battmgr_caihong_charge_suspend(struct qcom_battmgr *battmgr)
 
 static int qcom_battmgr_caihong_charge_resume(struct qcom_battmgr *battmgr)
 {
-	if (battmgr->oneplus_charge_control) {
-		WRITE_ONCE(battmgr->oneplus_charge_suspended, false);
+	if (battmgr->oneplus_charge_control)
 		mod_delayed_work(system_freezable_wq, &battmgr->oneplus_charge_work, 0);
-	}
 	return 0;
 }
 

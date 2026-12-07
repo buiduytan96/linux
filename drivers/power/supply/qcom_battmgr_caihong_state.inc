@@ -19,7 +19,6 @@
 	bool oneplus_charge_inhibit;
 	bool oneplus_charge_applied;
 	bool oneplus_charge_latched;
-	bool oneplus_charge_suspended;
 	bool oneplus_charge_dirty;
 	bool oneplus_charge_verify_pending;
 	unsigned int oneplus_charge_behaviour;
