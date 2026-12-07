@@ -22,6 +22,8 @@ struct q6apm_graph;
 #define MODULE_ID_PLACEHOLDER_DECODER	0x07001009
 #define MODULE_ID_I2S_SINK		0x0700100A
 #define MODULE_ID_I2S_SOURCE		0x0700100B
+#define MODULE_ID_TDM_SINK		0x0700100E
+#define MODULE_ID_TDM_SOURCE		0x0700100F
 #define MODULE_ID_SAL			0x07001010
 #define MODULE_ID_MFC			0x07001015
 #define MODULE_ID_DATA_LOGGING		0x0700101A
@@ -69,6 +71,7 @@ struct q6apm_graph;
 #define APM_CMD_RSP_SHARED_MEM_MAP_REGIONS	0x02001001
 #define APM_MMAP_TOKEN_GID_MASK			GENMASK(15, 0)
 #define APM_MMAP_TOKEN_MAP_TYPE_POS_BUF		BIT(16)
+#define APM_MMAP_TOKEN_MAP_TYPE_CALIBRATION	BIT(17)
 #define APM_MMAP_TOKEN_MAP_TYPE_SHIFT		16
 #define APM_CMD_RSP_GET_CFG			0x02001000
 #define APM_CMD_CLOSE_ALL			0x01001013
@@ -532,6 +535,27 @@ struct param_id_i2s_intf_cfg {
 	uint16_t ws_src;
 } __packed;
 
+#define PARAM_ID_TDM_INTF_CFG			0x0800101B
+struct param_id_tdm_intf_cfg {
+	uint32_t lpaif_type;
+	uint32_t intf_idx;
+	uint16_t sync_src;
+	uint16_t ctrl_data_out_enable;
+	uint32_t slot_mask;
+	uint16_t nslots_per_frame;
+	uint16_t slot_width;
+	uint16_t sync_mode;
+	uint16_t ctrl_invert_sync_pulse;
+	uint16_t ctrl_sync_data_delay;
+	uint16_t reserved;
+} __packed;
+
+#define PARAM_ID_TDM_LANE_CFG			0x0800106A
+struct param_id_tdm_lane_cfg {
+	uint16_t lane_mask;
+	uint16_t reserved;
+} __packed;
+
 #define I2S_INTF_TYPE_PRIMARY		0
 #define I2S_INTF_TYPE_SECONDARY		1
 #define I2S_INTF_TYPE_TERTIARY		2
@@ -637,6 +661,8 @@ struct param_id_fram_size_factor {
 	uint32_t frame_size_factor;
 } __packed;
 
+#define PARAM_ID_HW_INTF_CLK_CFG		0x0800113C
+
 #define APM_CONTAINER_PROP_ID_PARENT_CONTAINER_ID	0x080010CB
 
 struct apm_cont_prop_id_parent_container  {
@@ -727,15 +753,27 @@ struct param_id_sal_limiter_enable {
 	uint32_t enable_lim;
 } __packed;
 
+#define PARAM_ID_CHMIXER_COEFF			0x0800101F
 #define PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT	0x08001024
 #define PARAM_ID_EARLY_EOS_DELAY		0x0800114C
 #define EARLY_EOS_DELAY_MS			150
+#define CHMIXER_COEFF_UNITY			0x4000
 
 struct param_id_mfc_media_format {
 	uint32_t sample_rate;
 	uint16_t bit_width;
 	uint16_t num_channels;
 	uint16_t channel_mapping[];
+} __packed;
+
+struct param_id_chmixer_coeff {
+	uint32_t num_coeff_tables;
+} __packed;
+
+struct chmixer_coeff_table {
+	uint16_t num_output_channels;
+	uint16_t num_input_channels;
+	uint16_t channel_data[];
 } __packed;
 
 struct param_id_gapless_early_eos_delay_t {
@@ -963,6 +1001,8 @@ struct audioreach_module {
 	u16 bit_clk_type;
 	u8 inv_int_bit_clk;
 	u8 inv_ext_bit_clk;
+	bool mfc_stereo_to_8;
+	bool caihong_aw_calibration;
 
 	/* PCM module specific */
 	uint32_t interleave_type;

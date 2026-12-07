@@ -58,7 +58,7 @@ struct msm_kms_funcs {
 	 * If mdp4 is migrated to runpm, we could probably drop these
 	 * and use runpm directly.
 	 */
-	void (*enable_commit)(struct msm_kms *kms);
+	int (*enable_commit)(struct msm_kms *kms);
 	void (*disable_commit)(struct msm_kms *kms);
 
 	/**

@@ -1769,6 +1769,22 @@
 			no-map;
 		};
 
+		camera_icp_qdss_iova: camera-icp-qdss-iova {
+			iommu-addresses = <&camera_icp 0 0xc0000000 0 0x100000>;
+		};
+
+		camera_icp_device_iova: camera-icp-device-iova {
+			iommu-addresses = <&camera_icp 0 0xc0100000 0 0x100000>;
+		};
+
+		camera_icp_uncached_iova: camera-icp-uncached-iova {
+			iommu-addresses = <&camera_icp 0 0xc0200000 0 0x500000>;
+		};
+
+		camera_icp_shared_iova: camera-icp-shared-iova {
+			iommu-addresses = <&camera_icp 0 0xc0700000 0 0x38e00000>;
+		};
+
 		tz_stat_mem: tz-stat@82700000 {
 			reg = <0 0x82700000 0 0x100000>;
 			no-map;
@@ -4041,7 +4057,10 @@
 
 		ufs_mem_hc: ufshc@1d84000 {
 			compatible = "qcom,sm8650-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
-			reg = <0 0x01d84000 0 0x3000>;
+			reg = <0 0x01d84000 0 0x3000>,
+			      <0 0x01da0000 0 0x15000>;
+			reg-names = "std",
+				    "mcq";
 
 			interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH 0>;
 
@@ -4080,6 +4099,8 @@
 			iommus = <&apps_smmu 0x60 0>;
 
 			dma-coherent;
+
+			msi-parent = <&gic_its 0x60>;
 
 			lanes-per-direction = <2>;
 			qcom,ice = <&ice>;
@@ -5340,6 +5361,85 @@
 			#power-domain-cells = <1>;
 		};
 
+		camera_icp: remoteproc@ac01000 {
+			compatible = "qcom,sm8650-camera-icp";
+			reg = <0 0x0ac01000 0 0x1000>,
+			      <0 0x0ac04000 0 0x1000>;
+			reg-names = "csr", "watchdog";
+
+			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING 0>;
+			interrupt-names = "watchdog";
+
+			clocks = <&camcc CAM_CC_ICP_AHB_CLK>,
+				 <&camcc CAM_CC_ICP_CLK_SRC>,
+				 <&camcc CAM_CC_ICP_CLK>,
+				 <&camcc CAM_CC_QDSS_DEBUG_XO_CLK>,
+				 <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_CORE_AHB_CLK>,
+				 <&camcc CAM_CC_DRV_AHB_CLK>,
+				 <&camcc CAM_CC_FAST_AHB_CLK_SRC>,
+				 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_RT_CLK_SRC>,
+				 <&camcc CAM_CC_CAMNOC_AXI_RT_CLK>,
+				 <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
+				 <&camcc CAM_CC_DRV_XO_CLK>,
+				 <&camcc CAM_CC_PLL0>,
+				 <&camcc CAM_CC_BPS_AHB_CLK>,
+				 <&camcc CAM_CC_BPS_FAST_AHB_CLK>,
+				 <&camcc CAM_CC_BPS_CLK_SRC>,
+				 <&camcc CAM_CC_BPS_CLK>,
+				 <&camcc CAM_CC_CPAS_BPS_CLK>,
+				 <&camcc CAM_CC_IPE_NPS_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_NPS_FAST_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_PPS_FAST_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_NPS_CLK_SRC>,
+				 <&camcc CAM_CC_IPE_NPS_CLK>,
+				 <&camcc CAM_CC_IPE_PPS_CLK>,
+				 <&camcc CAM_CC_CPAS_IPE_NPS_CLK>;
+			clock-names = "icp_ahb", "icp_src", "icp", "qdss",
+				      "gcc_ahb", "gcc_axi_hf", "gcc_axi_sf",
+				      "slow_ahb_src", "cpas_ahb", "cpas_core_ahb",
+				      "drv_ahb", "fast_ahb_src", "cpas_fast_ahb",
+				      "camnoc_axi_rt_src", "camnoc_axi_rt",
+				      "camnoc_axi_nrt", "drv_xo", "pll0",
+				      "bps_ahb", "bps_fast_ahb", "bps_src",
+				      "bps", "cpas_bps", "ipe_nps_ahb",
+				      "ipe_nps_fast_ahb", "ipe_pps_fast_ahb",
+				      "ipe_nps_src", "ipe_nps", "ipe_pps",
+				      "cpas_ipe_nps";
+			interconnects = <&gem_noc MASTER_APPSS_PROC 0
+					 &config_noc SLAVE_CAMERA_CFG 0>,
+					<&mmss_noc MASTER_CAMNOC_ICP 0
+					 &mc_virt SLAVE_EBI1 0>;
+			interconnect-names = "ahb", "memory";
+			iommus = <&apps_smmu 0x1820 0>,
+				 <&apps_smmu 0x18c0 0>,
+				 <&apps_smmu 0x1800 0>,
+				 <&apps_smmu 0x1840 0>,
+				 <&apps_smmu 0x1880 0>;
+			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>,
+					<&camcc CAM_CC_BPS_GDSC>,
+					<&camcc CAM_CC_IPE_0_GDSC>;
+			power-domain-names = "top", "bps", "ipe";
+			memory-region = <&camera_mem>,
+					<&camera_icp_qdss_iova>,
+					<&camera_icp_device_iova>,
+					<&camera_icp_uncached_iova>,
+					<&global_sync_mem>,
+					<&camera_icp_shared_iova>;
+			memory-region-names = "firmware", "qdss-iova",
+					      "device-iova", "uncached-iova",
+					      "global-sync", "shared-iova";
+			firmware-name = "qcom/sm8650/CAMERA_ICP.mbn";
+			dma-coherent;
+
+			status = "disabled";
+		};
+
 		cci0: cci@ac15000 {
 			compatible = "qcom,sm8650-cci", "qcom,msm8996-cci";
 			reg = <0 0x0ac15000 0 0x1000>;
@@ -5756,6 +5856,11 @@
 					opp-514000000 {
 						opp-hz = /bits/ 64 <514000000>;
 						required-opps = <&rpmhpd_opp_nom>;
+					};
+
+					opp-600000000 {
+						opp-hz = /bits/ 64 <600000000>;
+						required-opps = <&rpmhpd_opp_nom_l1>;
 					};
 				};
 			};

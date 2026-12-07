@@ -153,6 +153,7 @@ struct qcom_geni_serial_port {
 	bool rx_tx_swap;
 	bool cts_rts_swap;
 	bool manual_flow;
+	bool fifo_mode;
 	bool tx_kick_enabled;
 	struct irq_work tx_kick;
 	struct qcom_geni_private_data private_data;
@@ -465,8 +466,7 @@ static int qcom_geni_serial_poll_init(struct uart_port *uport)
 }
 #endif
 
-#ifdef CONFIG_SERIAL_QCOM_GENI_CONSOLE
-static void handle_rx_console(struct uart_port *uport, u32 bytes, bool drop)
+static void handle_rx_fifo(struct uart_port *uport, u32 bytes, bool drop)
 {
 	u32 i;
 	unsigned char buf[sizeof(u32)];
@@ -502,12 +502,6 @@ static void handle_rx_console(struct uart_port *uport, u32 bytes, bool drop)
 	if (!drop)
 		tty_flip_buffer_push(tport);
 }
-#else
-static void handle_rx_console(struct uart_port *uport, u32 bytes, bool drop)
-{
-
-}
-#endif
 
 static void qcom_geni_serial_handle_rx_fifo(struct uart_port *uport, bool drop)
 {
@@ -530,7 +524,7 @@ static void qcom_geni_serial_handle_rx_fifo(struct uart_port *uport, bool drop)
 		total_bytes += last_word_byte_cnt;
 	else
 		total_bytes += BYTES_PER_FIFO_WORD;
-	handle_rx_console(uport, total_bytes, drop);
+	handle_rx_fifo(uport, total_bytes, drop);
 }
 
 #ifdef CONFIG_SERIAL_QCOM_GENI_CONSOLE
@@ -1326,7 +1320,8 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 	/* Atomic console output queues tx_kick without taking the port lock. */
 	WRITE_ONCE(port->tx_kick_enabled, false);
 	irq_work_sync(&port->tx_kick);
-	disable_irq(uport->irq);
+	if (!uport->suspended)
+		disable_irq(uport->irq);
 
 	uart_port_lock_irq(uport);
 	qcom_geni_serial_stop_tx(uport);
@@ -1397,7 +1392,8 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
 	geni_se_config_packing(&port->se, BITS_PER_BYTE, BYTES_PER_FIFO_WORD,
 			       false, true, true);
 	geni_se_init(&port->se, UART_RX_WM, port->rx_fifo_depth - 2);
-	geni_se_select_mode(&port->se, port->dev_data->mode);
+	geni_se_select_mode(&port->se, port->fifo_mode ? GENI_SE_FIFO :
+							 port->dev_data->mode);
 	port->setup = true;
 
 	return 0;
@@ -1861,6 +1857,8 @@ static const struct uart_ops qcom_geni_uart_pops = {
 	.get_mctrl = qcom_geni_serial_get_mctrl,
 };
 
+#include "qcom_geni_serial_fifo.inc"
+
 static int qcom_geni_serial_panic_notifier(struct notifier_block *nb,
 					   unsigned long action, void *data)
 {
@@ -1917,6 +1915,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	port->dev_data = data;
 	port->se.dev = &pdev->dev;
 	port->se.wrapper = dev_get_drvdata(pdev->dev.parent);
+	qcom_geni_serial_select_fifo_mode(pdev, data, port);
 
 	ret = port->dev_data->resources_init(&port->se);
 	if (ret)
@@ -1936,7 +1935,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	port->rx_fifo_depth = DEF_FIFO_DEPTH_WORDS;
 	port->tx_fifo_width = DEF_FIFO_WIDTH_BITS;
 
-	if (!data->console) {
+	if (!data->console && !port->fifo_mode) {
 		port->rx_buf = devm_kzalloc(uport->dev,
 					    DMA_RX_BUF_SIZE, GFP_KERNEL);
 		if (!port->rx_buf) {
@@ -2090,6 +2089,7 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+	bool irq_disabled = false;
 	int ret;
 
 	/*
@@ -2101,7 +2101,15 @@ static int qcom_geni_serial_suspend(struct device *dev)
 		geni_icc_set_bw(&port->se);
 	}
 
+	if (tty_port_initialized(&uport->state->port)) {
+		disable_irq(uport->irq);
+		irq_disabled = true;
+	}
+
 	ret = uart_suspend_port(private_data->drv, uport);
+	if (irq_disabled && (ret || !uport->suspended)) {
+		enable_irq(uport->irq);
+	}
 	if (ret)
 		return ret;
 
