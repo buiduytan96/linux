@@ -308,11 +308,14 @@ struct qcom_pcie {
 	struct gpio_desc *reset;
 	int global_irq;
 	bool use_pm_opp;
+	bool async_resume_queued;
+	struct work_struct async_resume_work;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
 static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 				  struct pci_dev *pdev);
+static void qcom_pcie_async_resume_work(struct work_struct *work);
 
 static void __qcom_pcie_perst_assert(struct qcom_pcie *pcie, bool assert)
 {
@@ -2360,6 +2363,8 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	qcom_pcie_icc_opp_update(pcie);
 
+	INIT_WORK(&pcie->async_resume_work, qcom_pcie_async_resume_work);
+
 	if (pcie->mhi)
 		qcom_pcie_init_debugfs(pcie);
 
@@ -2389,6 +2394,13 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	if (pcie->async_resume_queued) {
+		pcie->async_resume_queued = false;
+		qcom_pcie_async_resume_work(&pcie->async_resume_work);
+	} else {
+		flush_work(&pcie->async_resume_work);
+	}
 
 	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
@@ -2439,7 +2451,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	return ret;
 }
 
-static int qcom_pcie_resume_noirq(struct device *dev)
+static int qcom_pcie_resume_noirq_sync(struct device *dev)
 {
 	struct qcom_pcie *pcie;
 	int ret;
@@ -2506,6 +2518,65 @@ disable_icc_cpu:
 	return ret;
 }
 
+static bool qcom_pcie_bus_has_bound_endpoint(struct pci_bus *bus)
+{
+	struct pci_dev *pdev;
+
+	list_for_each_entry(pdev, &bus->devices, bus_list) {
+		if (!pci_is_bridge(pdev) && pdev->driver)
+			return true;
+		if (pdev->subordinate &&
+		    qcom_pcie_bus_has_bound_endpoint(pdev->subordinate))
+			return true;
+	}
+	return false;
+}
+
+static void qcom_pcie_async_resume_work(struct work_struct *work)
+{
+	struct qcom_pcie *pcie = container_of(work, struct qcom_pcie,
+					      async_resume_work);
+	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
+	int ret;
+
+	ret = qcom_pcie_resume_noirq_sync(pcie->pci->dev);
+	if (ret)
+		dev_err(pcie->pci->dev, "Async PCIe resume failed: %d\n", ret);
+
+	if (bridge)
+		pci_host_finish_async_resume(bridge);
+}
+
+static int qcom_pcie_resume_noirq(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	struct pci_host_bridge *bridge;
+
+	if (!pcie)
+		return 0;
+
+	bridge = pcie->pci->pp.bridge;
+	if (pcie->pci->suspended && bridge && bridge->bus &&
+	    !qcom_pcie_bus_has_bound_endpoint(bridge->bus)) {
+		reinit_completion(&bridge->async_resume_done);
+		WRITE_ONCE(bridge->async_resume_pending, true);
+		pcie->async_resume_queued = true;
+		return 0;
+	}
+
+	return qcom_pcie_resume_noirq_sync(dev);
+}
+
+static void qcom_pcie_complete(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie && pcie->async_resume_queued) {
+		pcie->async_resume_queued = false;
+		queue_work(system_dfl_wq, &pcie->async_resume_work);
+	}
+}
+
 static const struct of_device_id qcom_pcie_match[] = {
 	{ .compatible = "qcom,hawi-pcie", .data = &cfg_1_9_0 },
 	{ .compatible = "qcom,pcie-apq8064", .data = &cfg_2_1_0 },
@@ -2552,6 +2623,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
+	.complete = pm_sleep_ptr(qcom_pcie_complete),
 };
 
 static struct platform_driver qcom_pcie_driver = {

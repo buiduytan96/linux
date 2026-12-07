@@ -204,6 +204,7 @@ struct wcd939x_priv {
 	u32 tx_mode[TX_ADC_MAX];
 	int variant;
 	struct gpio_desc *reset_gpio;
+	struct regulator *vdd_mic_bias;
 	int hphr_pdm_wd_int;
 	int hphl_pdm_wd_int;
 	int ear_pdm_wd_int;
@@ -213,7 +214,7 @@ struct wcd939x_priv {
 };
 
 static const char * const wcd939x_supplies[] = {
-	"vdd-rxtx", "vdd-io", "vdd-buck", "vdd-mic-bias", "vdd-px",
+	"vdd-rxtx", "vdd-io", "vdd-buck", "vdd-px",
 };
 
 static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(ear_pa_gain, 600, -1800);
@@ -3171,6 +3172,11 @@ static bool wcd939x_swap_gnd_mic(struct snd_soc_component *component)
 }
 #endif /* CONFIG_TYPEC */
 
+static void wcd939x_disable_vdd_mic_bias(void *data)
+{
+	regulator_disable(data);
+}
+
 static int wcd939x_populate_dt_data(struct wcd939x_priv *wcd939x, struct device *dev)
 {
 	struct wcd_mbhc_config *cfg = &wcd939x->mbhc_cfg;
@@ -3188,6 +3194,20 @@ static int wcd939x_populate_dt_data(struct wcd939x_priv *wcd939x, struct device 
 					     wcd939x_supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+
+	wcd939x->vdd_mic_bias = devm_regulator_get(dev, "vdd-mic-bias");
+	if (IS_ERR(wcd939x->vdd_mic_bias))
+		return dev_err_probe(dev, PTR_ERR(wcd939x->vdd_mic_bias),
+				     "Failed to get vdd-mic-bias supply\n");
+
+	ret = regulator_enable(wcd939x->vdd_mic_bias);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to enable vdd-mic-bias supply\n");
+
+	ret = devm_add_action_or_reset(dev, wcd939x_disable_vdd_mic_bias,
+				       wcd939x->vdd_mic_bias);
+	if (ret)
+		return ret;
 
 	ret = wcd_dt_parse_micbias_info(&wcd939x->common);
 	if (ret)
@@ -3600,12 +3620,29 @@ static const struct of_device_id wcd939x_dt_match[] = {
 MODULE_DEVICE_TABLE(of, wcd939x_dt_match);
 #endif
 
+static int wcd939x_suspend(struct device *dev)
+{
+	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
+
+	return regulator_disable(wcd939x->vdd_mic_bias);
+}
+
+static int wcd939x_resume(struct device *dev)
+{
+	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
+
+	return regulator_enable(wcd939x->vdd_mic_bias);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(wcd939x_pm_ops, wcd939x_suspend, wcd939x_resume);
+
 static struct platform_driver wcd939x_codec_driver = {
 	.probe = wcd939x_probe,
 	.remove = wcd939x_remove,
 	.driver = {
 		.name = "wcd939x_codec",
 		.of_match_table = of_match_ptr(wcd939x_dt_match),
+		.pm = pm_sleep_ptr(&wcd939x_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };

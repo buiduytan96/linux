@@ -8,6 +8,7 @@
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
@@ -132,6 +133,10 @@ static int drm_aux_bridge_probe(struct auxiliary_device *auxdev,
 	/* passthrough data, allow everything */
 	data->bridge.interlace_allowed = true;
 	data->bridge.ycbcr_420_allowed = true;
+
+	/* Allow parent device (e.g. Type-C/USB-DP) to runtime-suspend when idle */
+	pm_runtime_no_callbacks(data->dev);
+	devm_pm_runtime_enable(data->dev);
 
 	return devm_drm_bridge_add(data->dev, &data->bridge);
 }

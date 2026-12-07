@@ -493,11 +493,28 @@ static inline bool pci_device_can_probe(struct pci_dev *pdev)
 }
 #endif
 
+static bool pci_host_async_resume_pending(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+
+	return bridge && READ_ONCE(bridge->async_resume_pending);
+}
+
+static void pci_host_wait_async_resume(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+
+	if (bridge)
+		wait_for_completion(&bridge->async_resume_done);
+}
+
 static int pci_device_probe(struct device *dev)
 {
 	int error;
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	struct pci_driver *drv = to_pci_driver(dev->driver);
+
+	pci_host_wait_async_resume(pci_dev);
 
 	if (!pci_device_can_probe(pci_dev))
 		return -ENODEV;
@@ -764,6 +781,8 @@ static int pci_pm_prepare(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 
+	pci_host_wait_async_resume(pci_dev);
+
 	dev_pm_set_strict_midlayer(dev, true);
 
 	if (pm && pm->prepare) {
@@ -788,6 +807,11 @@ static int pci_pm_prepare(struct device *dev)
 static void pci_pm_complete(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
+
+	if (pci_host_async_resume_pending(pci_dev)) {
+		dev_pm_set_strict_midlayer(dev, false);
+		return;
+	}
 
 	pci_dev_complete_resume(pci_dev);
 	pm_generic_complete(dev);
@@ -1009,6 +1033,9 @@ static int pci_pm_resume_noirq(struct device *dev)
 	if (dev_pm_skip_resume(dev))
 		return 0;
 
+	if (pci_host_async_resume_pending(pci_dev))
+		return 0;
+
 	/*
 	 * In the suspend-to-idle case, devices left in D0 during suspend will
 	 * stay in D0, so it is not necessary to restore or update their
@@ -1038,6 +1065,9 @@ static int pci_pm_resume_early(struct device *dev)
 	if (dev_pm_skip_resume(dev))
 		return 0;
 
+	if (pci_host_async_resume_pending(to_pci_dev(dev)))
+		return 0;
+
 	return pm_generic_resume_early(dev);
 }
 
@@ -1045,6 +1075,9 @@ static int pci_pm_resume(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+
+	if (pci_host_async_resume_pending(pci_dev))
+		return 0;
 
 	/*
 	 * This is necessary for the suspend error path in which resume is
@@ -1070,7 +1103,51 @@ static int pci_pm_resume(struct device *dev)
 	return 0;
 }
 
+static void pci_host_finish_async_resume_bus(struct pci_bus *bus)
+{
+	struct pci_dev *pdev;
+
+	list_for_each_entry(pdev, &bus->devices, bus_list) {
+		if (pci_is_bridge(pdev)) {
+			pci_pm_resume_noirq(&pdev->dev);
+			pci_pm_resume_early(&pdev->dev);
+			pci_pm_resume(&pdev->dev);
+			pci_pm_complete(&pdev->dev);
+		} else {
+			/*
+			 * Endpoints are guaranteed unbound when deferred; a concurrent
+			 * bind may already have set dev->driver while waiting on
+			 * async_resume_done, so restore PCI state only (no driver PM).
+			 */
+			pci_pm_default_resume_early(pdev);
+			pci_fixup_device(pci_fixup_resume_early, pdev);
+			if (pdev->state_saved)
+				pci_restore_standard_config(pdev);
+			pci_pm_default_resume(pdev);
+			pci_dev_complete_resume(pdev);
+		}
+		if (pdev->subordinate)
+			pci_host_finish_async_resume_bus(pdev->subordinate);
+	}
+}
+
+void pci_host_finish_async_resume(struct pci_host_bridge *bridge)
+{
+	WRITE_ONCE(bridge->async_resume_pending, false);
+	if (bridge->bus)
+		pci_host_finish_async_resume_bus(bridge->bus);
+	complete_all(&bridge->async_resume_done);
+}
+EXPORT_SYMBOL_GPL(pci_host_finish_async_resume);
+
 #else /* !CONFIG_SUSPEND */
+
+void pci_host_finish_async_resume(struct pci_host_bridge *bridge)
+{
+	WRITE_ONCE(bridge->async_resume_pending, false);
+	complete_all(&bridge->async_resume_done);
+}
+EXPORT_SYMBOL_GPL(pci_host_finish_async_resume);
 
 #define pci_pm_suspend		NULL
 #define pci_pm_suspend_late	NULL
