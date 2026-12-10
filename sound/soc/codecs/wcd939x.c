@@ -205,6 +205,8 @@ struct wcd939x_priv {
 	int variant;
 	struct gpio_desc *reset_gpio;
 	struct regulator *vdd_mic_bias;
+	unsigned int vdd_mic_bias_users;
+	bool vdd_mic_bias_suspended;
 	int hphr_pdm_wd_int;
 	int hphl_pdm_wd_int;
 	int ear_pdm_wd_int;
@@ -1263,12 +1265,37 @@ static int wcd939x_adc_enable_req(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static int wcd939x_vdd_mic_bias_get(struct wcd939x_priv *wcd939x)
+{
+	int ret = 0;
+
+	guard(mutex)(&wcd939x->micb_lock);
+	if (wcd939x->vdd_mic_bias_users == 0 && !wcd939x->vdd_mic_bias_suspended) {
+		ret = regulator_enable(wcd939x->vdd_mic_bias);
+		if (ret)
+			return ret;
+	}
+	wcd939x->vdd_mic_bias_users++;
+	return 0;
+}
+
+static void wcd939x_vdd_mic_bias_put(struct wcd939x_priv *wcd939x)
+{
+	guard(mutex)(&wcd939x->micb_lock);
+	if (WARN_ON_ONCE(wcd939x->vdd_mic_bias_users == 0))
+		return;
+	wcd939x->vdd_mic_bias_users--;
+	if (wcd939x->vdd_mic_bias_users == 0 && !wcd939x->vdd_mic_bias_suspended)
+		regulator_disable(wcd939x->vdd_mic_bias);
+}
+
 static int wcd939x_micbias_control(struct snd_soc_component *component,
 				   int micb_num, int req, bool is_dapm)
 {
 	struct wcd939x_priv *wcd939x = snd_soc_component_get_drvdata(component);
 	int micb_index = micb_num - 1;
 	u16 micb_reg;
+	int ret;
 
 	switch (micb_num) {
 	case MIC_BIAS_1:
@@ -1291,6 +1318,12 @@ static int wcd939x_micbias_control(struct snd_soc_component *component,
 
 	switch (req) {
 	case MICB_PULLUP_ENABLE:
+		if (wcd939x->pullup_ref[micb_index] == 0 &&
+		    wcd939x->micb_ref[micb_index] == 0) {
+			ret = wcd939x_vdd_mic_bias_get(wcd939x);
+			if (ret)
+				return ret;
+		}
 		wcd939x->pullup_ref[micb_index]++;
 		if (wcd939x->pullup_ref[micb_index] == 1 &&
 		    wcd939x->micb_ref[micb_index] == 0)
@@ -1299,15 +1332,24 @@ static int wcd939x_micbias_control(struct snd_soc_component *component,
 						      MICB_BIAS_PULL_UP);
 		break;
 	case MICB_PULLUP_DISABLE:
-		if (wcd939x->pullup_ref[micb_index] > 0)
+		if (wcd939x->pullup_ref[micb_index] > 0) {
 			wcd939x->pullup_ref[micb_index]--;
-		if (wcd939x->pullup_ref[micb_index] == 0 &&
-		    wcd939x->micb_ref[micb_index] == 0)
-			snd_soc_component_write_field(component, micb_reg,
-						      WCD939X_MICB_ENABLE,
-						      MICB_BIAS_DISABLE);
+			if (wcd939x->pullup_ref[micb_index] == 0 &&
+			    wcd939x->micb_ref[micb_index] == 0) {
+				snd_soc_component_write_field(component, micb_reg,
+							      WCD939X_MICB_ENABLE,
+							      MICB_BIAS_DISABLE);
+				wcd939x_vdd_mic_bias_put(wcd939x);
+			}
+		}
 		break;
 	case MICB_ENABLE:
+		if (wcd939x->micb_ref[micb_index] == 0 &&
+		    wcd939x->pullup_ref[micb_index] == 0) {
+			ret = wcd939x_vdd_mic_bias_get(wcd939x);
+			if (ret)
+				return ret;
+		}
 		wcd939x->micb_ref[micb_index]++;
 		if (wcd939x->micb_ref[micb_index] == 1) {
 			snd_soc_component_write_field(component,
@@ -1354,28 +1396,30 @@ static int wcd939x_micbias_control(struct snd_soc_component *component,
 					      WCD_EVENT_POST_DAPM_MICBIAS_2_ON);
 		break;
 	case MICB_DISABLE:
-		if (wcd939x->micb_ref[micb_index] > 0)
+		if (wcd939x->micb_ref[micb_index] > 0) {
 			wcd939x->micb_ref[micb_index]--;
 
-		if (wcd939x->micb_ref[micb_index] == 0 &&
-		    wcd939x->pullup_ref[micb_index] > 0)
-			snd_soc_component_write_field(component, micb_reg,
-						      WCD939X_MICB_ENABLE,
-						      MICB_BIAS_PULL_UP);
-		else if (wcd939x->micb_ref[micb_index] == 0 &&
-			 wcd939x->pullup_ref[micb_index] == 0) {
-			if (micb_num  == MIC_BIAS_2)
-				wcd_mbhc_event_notify(wcd939x->wcd_mbhc,
-						      WCD_EVENT_PRE_MICBIAS_2_OFF);
+			if (wcd939x->micb_ref[micb_index] == 0 &&
+			    wcd939x->pullup_ref[micb_index] > 0)
+				snd_soc_component_write_field(component, micb_reg,
+							      WCD939X_MICB_ENABLE,
+							      MICB_BIAS_PULL_UP);
+			else if (wcd939x->micb_ref[micb_index] == 0 &&
+				 wcd939x->pullup_ref[micb_index] == 0) {
+				if (micb_num == MIC_BIAS_2)
+					wcd_mbhc_event_notify(wcd939x->wcd_mbhc,
+							      WCD_EVENT_PRE_MICBIAS_2_OFF);
 
-			snd_soc_component_write_field(component, micb_reg,
-						      WCD939X_MICB_ENABLE,
-						      MICB_BIAS_DISABLE);
-			if (micb_num  == MIC_BIAS_2)
-				wcd_mbhc_event_notify(wcd939x->wcd_mbhc,
-						      WCD_EVENT_POST_MICBIAS_2_OFF);
+				snd_soc_component_write_field(component, micb_reg,
+							      WCD939X_MICB_ENABLE,
+							      MICB_BIAS_DISABLE);
+				wcd939x_vdd_mic_bias_put(wcd939x);
+				if (micb_num == MIC_BIAS_2)
+					wcd_mbhc_event_notify(wcd939x->wcd_mbhc,
+							      WCD_EVENT_POST_MICBIAS_2_OFF);
+			}
 		}
-		if (is_dapm && micb_num  == MIC_BIAS_2)
+		if (is_dapm && micb_num == MIC_BIAS_2)
 			wcd_mbhc_event_notify(wcd939x->wcd_mbhc,
 					      WCD_EVENT_POST_DAPM_MICBIAS_2_OFF);
 		break;
@@ -3174,7 +3218,13 @@ static bool wcd939x_swap_gnd_mic(struct snd_soc_component *component)
 
 static void wcd939x_disable_vdd_mic_bias(void *data)
 {
-	regulator_disable(data);
+	struct wcd939x_priv *wcd939x = data;
+
+	guard(mutex)(&wcd939x->micb_lock);
+	if (wcd939x->vdd_mic_bias_users > 0 && !wcd939x->vdd_mic_bias_suspended) {
+		regulator_disable(wcd939x->vdd_mic_bias);
+		wcd939x->vdd_mic_bias_users = 0;
+	}
 }
 
 static int wcd939x_populate_dt_data(struct wcd939x_priv *wcd939x, struct device *dev)
@@ -3200,12 +3250,8 @@ static int wcd939x_populate_dt_data(struct wcd939x_priv *wcd939x, struct device 
 		return dev_err_probe(dev, PTR_ERR(wcd939x->vdd_mic_bias),
 				     "Failed to get vdd-mic-bias supply\n");
 
-	ret = regulator_enable(wcd939x->vdd_mic_bias);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to enable vdd-mic-bias supply\n");
-
 	ret = devm_add_action_or_reset(dev, wcd939x_disable_vdd_mic_bias,
-				       wcd939x->vdd_mic_bias);
+				       wcd939x);
 	if (ret)
 		return ret;
 
@@ -3623,15 +3669,31 @@ MODULE_DEVICE_TABLE(of, wcd939x_dt_match);
 static int wcd939x_suspend(struct device *dev)
 {
 	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
+	int ret;
 
-	return regulator_disable(wcd939x->vdd_mic_bias);
+	guard(mutex)(&wcd939x->micb_lock);
+	if (!wcd939x->vdd_mic_bias_suspended && wcd939x->vdd_mic_bias_users > 0) {
+		ret = regulator_disable(wcd939x->vdd_mic_bias);
+		if (ret)
+			return ret;
+	}
+	wcd939x->vdd_mic_bias_suspended = true;
+	return 0;
 }
 
 static int wcd939x_resume(struct device *dev)
 {
 	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
+	int ret;
 
-	return regulator_enable(wcd939x->vdd_mic_bias);
+	guard(mutex)(&wcd939x->micb_lock);
+	if (wcd939x->vdd_mic_bias_suspended && wcd939x->vdd_mic_bias_users > 0) {
+		ret = regulator_enable(wcd939x->vdd_mic_bias);
+		if (ret)
+			return ret;
+	}
+	wcd939x->vdd_mic_bias_suspended = false;
+	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(wcd939x_pm_ops, wcd939x_suspend, wcd939x_resume);
