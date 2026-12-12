@@ -225,6 +225,8 @@ err_disable:
 	return ret;
 }
 
+static int ktz8866_bias_power_off_locked(struct ktz8866 *ktz);
+
 static int ktz8866_bias_power_on_locked(struct ktz8866 *ktz)
 {
 	int ret;
@@ -239,16 +241,16 @@ static int ktz8866_bias_power_on_locked(struct ktz8866 *ktz)
 	/* Dual LCD Bias Power registers (+6.0V OUTP / -6.0V OUTN) */
 	ret = ktz8866_write(ktz, LCD_BOOST_CFG, 0x30);
 	if (ret)
-		return ret;
+		goto err_off;
 	ret = ktz8866_write(ktz, OUTP_CFG, 0x28);
 	if (ret)
-		return ret;
+		goto err_off;
 	ret = ktz8866_write(ktz, OUTN_CFG, 0x28);
 	if (ret)
-		return ret;
+		goto err_off;
 	ret = ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
 	if (ret)
-		return ret;
+		goto err_off;
 	usleep_range(1000, 1500);
 
 	if (ktz->enp_gpio) {
@@ -264,6 +266,10 @@ static int ktz8866_bias_power_on_locked(struct ktz8866 *ktz)
 	ktz->bias_enabled = true;
 
 	return 0;
+
+err_off:
+	ktz8866_bias_power_off_locked(ktz);
+	return ret;
 }
 
 static int ktz8866_bias_power_off_locked(struct ktz8866 *ktz)
