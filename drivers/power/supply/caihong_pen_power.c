@@ -53,13 +53,19 @@ static struct gpiod_lookup_table pen_gpios = {
 };
 
 /* TLMM exposes bias via pinctrl, not gpio_chip.set_config on this kernel. */
-static unsigned long pen_irq_config[] = {
+static unsigned long pen_irq_active_config[] = {
 	PIN_CONF_PACKED(PIN_CONFIG_BIAS_PULL_UP, 1),
+};
+
+static unsigned long pen_irq_sleep_config[] = {
+	PIN_CONF_PACKED(PIN_CONFIG_BIAS_PULL_DOWN, 1),
 };
 
 static const struct pinctrl_map pen_pinmaps[] = {
 	PIN_MAP_CONFIGS_GROUP(PEN_NAME, "irq-pull-up", "f100000.pinctrl",
-			      "gpio12", pen_irq_config),
+			      "gpio12", pen_irq_active_config),
+	PIN_MAP_CONFIGS_GROUP(PEN_NAME, "irq-pull-down", "f100000.pinctrl",
+			      "gpio12", pen_irq_sleep_config),
 };
 
 struct pen_boost_request {
@@ -87,6 +93,8 @@ struct pen_power {
 	struct pmic_glink_client *glink;
 	struct i2c_client *i2c;
 	struct gpio_desc *disable, *supply, *wake, *scan, *irq;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *irq_active, *irq_sleep;
 	struct mutex lock;
 	struct mutex power_lock;
 	spinlock_t ack_lock;
@@ -1051,10 +1059,15 @@ static int pen_get_hardware(struct pen_power *pen)
 	pinctrl = devm_pinctrl_get(dev);
 	if (IS_ERR(pinctrl))
 		return dev_err_probe(dev, PTR_ERR(pinctrl), "IRQ pinctrl\n");
+	pen->pinctrl = pinctrl;
 	irq_state = pinctrl_lookup_state(pinctrl, "irq-pull-up");
 	if (IS_ERR(irq_state))
 		return dev_err_probe(dev, PTR_ERR(irq_state), "IRQ bias state\n");
-	ret = pinctrl_select_state(pinctrl, irq_state);
+	pen->irq_active = irq_state;
+	pen->irq_sleep = pinctrl_lookup_state(pinctrl, "irq-pull-down");
+	if (IS_ERR(pen->irq_sleep))
+		return dev_err_probe(dev, PTR_ERR(pen->irq_sleep), "IRQ sleep bias state\n");
+	ret = pinctrl_select_state(pinctrl, pen->irq_active);
 	if (ret)
 		return dev_err_probe(dev, ret, "IRQ pull-up\n");
 	irq = gpiod_to_irq(pen->irq);
@@ -1119,6 +1132,16 @@ static int pen_probe(struct platform_device *pdev)
 	return pen_probe_result;
 }
 
+static void pen_sleep_pins(struct pen_power *pen)
+{
+	pen_off(pen);
+	/* Once supply is cut, release disable and pull IRQ down to avoid back-feed. */
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(pen->disable, 0);
+	if (pen->pinctrl && pen->irq_sleep)
+		pinctrl_select_state(pen->pinctrl, pen->irq_sleep);
+}
+
 static void pen_stop(struct platform_device *pdev)
 {
 	struct pen_power *pen = platform_get_drvdata(pdev);
@@ -1126,7 +1149,7 @@ static void pen_stop(struct platform_device *pdev)
 	mutex_lock(&pen->lock);
 	pen->suspended = true;
 	if (pen->hardware_ready)
-		pen_off(pen);
+		pen_sleep_pins(pen);
 	mutex_unlock(&pen->lock);
 }
 
@@ -1145,7 +1168,7 @@ static int pen_suspend(struct device *dev)
 		return -EBUSY;
 	pen->suspended = true;
 	if (pen->hardware_ready)
-		pen_off(pen);
+		pen_sleep_pins(pen);
 	mutex_unlock(&pen->lock);
 	return 0;
 }
@@ -1155,8 +1178,11 @@ static int pen_resume(struct device *dev)
 	struct pen_power *pen = dev_get_drvdata(dev);
 
 	mutex_lock(&pen->lock);
-	if (pen->hardware_ready)
+	if (pen->hardware_ready) {
 		pen_off(pen);
+		if (pen->pinctrl && pen->irq_active)
+			pinctrl_select_state(pen->pinctrl, pen->irq_active);
+	}
 	pen->suspended = false;
 	mutex_unlock(&pen->lock);
 	return 0;
