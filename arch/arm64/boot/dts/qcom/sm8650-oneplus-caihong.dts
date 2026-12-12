@@ -555,7 +555,6 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
-			regulator-always-on;
 			regulator-boot-on;
 		};
 	};
@@ -660,7 +659,6 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
-			regulator-always-on;
 			regulator-boot-on;
 		};
 
