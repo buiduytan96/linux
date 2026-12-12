@@ -1084,6 +1084,10 @@ static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 	nvt_stop_events(ts);
 	mutex_unlock(&ts->lock);
 	cancel_work_sync(&ts->resume_work);
+	mutex_lock(&ts->lock);
+	if (!ts->panel_ready && ts->reset_gpio)
+		gpiod_set_value_cansleep(ts->reset_gpio, 1);
+	mutex_unlock(&ts->lock);
 	return 0;
 }
 
