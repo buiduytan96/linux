@@ -1134,12 +1134,17 @@ static int pen_probe(struct platform_device *pdev)
 
 static void pen_sleep_pins(struct pen_power *pen)
 {
+	int ret;
+
 	pen_off(pen);
 	/* Once supply is cut, release disable and pull IRQ down to avoid back-feed. */
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(pen->disable, 0);
-	if (pen->pinctrl && pen->irq_sleep)
-		pinctrl_select_state(pen->pinctrl, pen->irq_sleep);
+	if (pen->pinctrl && pen->irq_sleep) {
+		ret = pinctrl_select_state(pen->pinctrl, pen->irq_sleep);
+		if (ret)
+			dev_warn(pen->dev, "IRQ pull-down failed: %d\n", ret);
+	}
 }
 
 static void pen_stop(struct platform_device *pdev)
@@ -1176,16 +1181,20 @@ static int pen_suspend(struct device *dev)
 static int pen_resume(struct device *dev)
 {
 	struct pen_power *pen = dev_get_drvdata(dev);
+	int ret = 0;
 
 	mutex_lock(&pen->lock);
 	if (pen->hardware_ready) {
 		pen_off(pen);
-		if (pen->pinctrl && pen->irq_active)
-			pinctrl_select_state(pen->pinctrl, pen->irq_active);
+		if (pen->pinctrl && pen->irq_active) {
+			ret = pinctrl_select_state(pen->pinctrl, pen->irq_active);
+			if (ret)
+				dev_warn(pen->dev, "IRQ pull-up restore failed: %d\n", ret);
+		}
 	}
 	pen->suspended = false;
 	mutex_unlock(&pen->lock);
-	return 0;
+	return ret;
 }
 static DEFINE_SIMPLE_DEV_PM_OPS(pen_pm, pen_suspend, pen_resume);
 
