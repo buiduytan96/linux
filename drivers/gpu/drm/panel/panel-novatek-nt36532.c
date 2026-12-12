@@ -12,6 +12,7 @@
 #include <linux/device-id/of.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
+#include <linux/ktz8866.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -106,11 +107,19 @@ static int nt36532_prepare(struct drm_panel *panel)
 	if (ret < 0)
 		return ret;
 
+	ret = ktz8866_set_lcd_bias(true);
+	if (ret < 0) {
+		regulator_bulk_disable(ARRAY_SIZE(nt36532_supplies),
+				       ctx->supplies);
+		return ret;
+	}
+
 	nt36532_reset(ctx);
 
 	ret = ctx->panel_info->init_sequence(ctx);
 	if (ret < 0) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		ktz8866_set_lcd_bias(false);
 		regulator_bulk_disable(ARRAY_SIZE(nt36532_supplies),
 				       ctx->supplies);
 		return ret;
@@ -213,6 +222,7 @@ static int nt36532_unprepare(struct drm_panel *panel)
 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	ktz8866_set_lcd_bias(false);
 	regulator_bulk_disable(ARRAY_SIZE(nt36532_supplies), ctx->supplies);
 
 	return 0;
