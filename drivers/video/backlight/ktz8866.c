@@ -199,25 +199,30 @@ static int ktz8866_hw_power_on_locked(struct ktz8866 *ktz)
 
 	ret = ktz8866_write(ktz, BL_EN, 0);
 	if (ret)
-		return ret;
+		goto err_disable;
 
 	ret = ktz8866_write(ktz, BL_BRT_LSB, 0);
 	if (ret)
-		return ret;
+		goto err_disable;
 
 	ret = ktz8866_write(ktz, BL_BRT_MSB, 0);
 	if (ret)
-		return ret;
+		goto err_disable;
 
 	ret = ktz8866_restore_regs_locked(ktz);
 	if (ret)
-		return ret;
+		goto err_disable;
 
 	ktz->hw_enabled = true;
 	ktz->led_on = false;
 	ktz->led_state_valid = true;
 
 	return 0;
+
+err_disable:
+	if (ktz->enable_gpio)
+		gpiod_set_value_cansleep(ktz->enable_gpio, 0);
+	return ret;
 }
 
 static int ktz8866_bias_power_on_locked(struct ktz8866 *ktz)
@@ -435,12 +440,18 @@ static void ktz8866_init(struct ktz8866 *ktz)
 	mutex_unlock(&ktz->lock);
 }
 
+static void ktz8866_slave_regmap_exit(void *data)
+{
+	regmap_exit(data);
+}
+
 static int ktz8866_slave_register(struct ktz8866 *ktz)
 {
 	struct device *dev = &ktz->client->dev;
 	struct ktz8866_slave *slave;
 	struct i2c_client *client;
 	struct device_node *np;
+	int ret;
 
 	np = of_parse_phandle(dev->of_node, "secondary", 0);
 	if (!np)
@@ -449,7 +460,7 @@ static int ktz8866_slave_register(struct ktz8866 *ktz)
 	client = of_find_i2c_device_by_node(np);
 	of_node_put(np);
 	if (!client)
-		return 0;
+		return -EPROBE_DEFER;
 
 	slave = devm_kzalloc(dev, sizeof(*slave), GFP_KERNEL);
 	if (!slave) {
@@ -460,55 +471,58 @@ static int ktz8866_slave_register(struct ktz8866 *ktz)
 	slave->client = client;
 	slave->regmap = regmap_init_i2c(client, &ktz8866_regmap_config);
 	if (IS_ERR(slave->regmap)) {
+		ret = PTR_ERR(slave->regmap);
 		put_device(&client->dev);
-		return dev_err_probe(&client->dev, PTR_ERR(slave->regmap),
-				     "failed to init regmap\n");
+		return dev_err_probe(dev, ret, "failed to init slave regmap\n");
 	}
 
 	put_device(&client->dev);
+
+	ret = devm_add_action_or_reset(dev, ktz8866_slave_regmap_exit, slave->regmap);
+	if (ret)
+		return ret;
 
 	ktz->slave = slave;
 
 	return 0;
 }
 
-static void reg_dump(struct ktz8866 *ktz, char *buf)
-{
-	unsigned int val;
-	int i, cur;
-
-	for (cur = i = 0; i <= REG_MAX; ++i) {
-		regmap_read(ktz->regmap, i, &val);
-		cur += sprintf(buf + cur, "master[%02x]: %02x", i, val);
-		if (ktz->slave) {
-			regmap_read(ktz->slave->regmap, i, &val);
-			cur += sprintf(buf + cur, ", slave[%02x]: %02x", i, val);
-		}
-		cur += sprintf(buf + cur, "\n");
-	}
-}
-
-static char debug_buf[4096];
 static ssize_t reg_dump_show(struct device *dev,
 			     struct device_attribute *attr,
 			     char *buf)
 {
 	struct backlight_device *bd = dev_get_drvdata(dev);
 	struct ktz8866 *ktz = bl_get_data(bd);
-	ssize_t ret;
+	unsigned int val;
+	ssize_t len = 0;
+	int i, ret;
 
 	mutex_lock(&ktz->lock);
 	if (!ktz->hw_enabled) {
-		ret = sysfs_emit(buf, "hw_en=0 (shutdown)\n");
+		len = sysfs_emit(buf, "hw_en=0 (shutdown)\n");
 		mutex_unlock(&ktz->lock);
-		return ret;
+		return len;
 	}
 
-	reg_dump(ktz, debug_buf);
-	ret = sysfs_emit(buf, "%s\n", debug_buf);
+	for (i = 0; i <= REG_MAX; ++i) {
+		ret = regmap_read(ktz->regmap, i, &val);
+		if (ret)
+			len += sysfs_emit_at(buf, len, "master[%02x]: err(%d)", i, ret);
+		else
+			len += sysfs_emit_at(buf, len, "master[%02x]: %02x", i, val);
+
+		if (ktz->slave) {
+			ret = regmap_read(ktz->slave->regmap, i, &val);
+			if (ret)
+				len += sysfs_emit_at(buf, len, ", slave[%02x]: err(%d)", i, ret);
+			else
+				len += sysfs_emit_at(buf, len, ", slave[%02x]: %02x", i, val);
+		}
+		len += sysfs_emit_at(buf, len, "\n");
+	}
 	mutex_unlock(&ktz->lock);
 
-	return ret;
+	return len;
 }
 
 static ssize_t reg_dump_store(struct device *dev,
@@ -517,10 +531,11 @@ static ssize_t reg_dump_store(struct device *dev,
 {
 	struct backlight_device *bd = dev_get_drvdata(dev);
 	struct ktz8866 *ktz = bl_get_data(bd);
-	int ret, val, reg, dual;
+	unsigned int val, reg;
+	int ret, dual;
 
 	ret = sscanf(buf, "%x %x %d", &reg, &val, &dual);
-	if (ret != 3)
+	if (ret != 3 || reg > REG_MAX || val > 0xff)
 		return -EINVAL;
 
 	mutex_lock(&ktz->lock);
@@ -529,7 +544,7 @@ static ssize_t reg_dump_store(struct device *dev,
 		return -EIO;
 	}
 
-	pr_err("write %x to %x, dual ? %s", val, reg, dual ? "true" : "false");
+	dev_dbg(dev, "write 0x%02x to 0x%02x, dual=%d\n", val, reg, !!dual);
 	if (dual)
 		ktz8866_ic_write_byte_dual(ktz, reg, val);
 	else
@@ -581,28 +596,42 @@ static int ktz8866_probe(struct i2c_client *client)
 	props.brightness = DEFAULT_BRIGHTNESS;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 
+	ret = ktz8866_slave_register(ktz);
+	if (ret)
+		return dev_err_probe(&client->dev, ret,
+				     "failed to register slave\n");
+
+	ktz8866_init(ktz);
+
 	backlight_dev = devm_backlight_device_register(&client->dev, "ktz8866-backlight",
 					&client->dev, ktz, &ktz8866_backlight_ops, &props);
 	if (IS_ERR(backlight_dev))
 		return dev_err_probe(&client->dev, PTR_ERR(backlight_dev),
 				"failed to register backlight device\n");
 
-	ret = ktz8866_slave_register(ktz);
-	if (ret)
-		return dev_err_probe(&client->dev, ret,
-				     "failed to register slave\n");
-
 	i2c_set_clientdata(client, backlight_dev);
-
-	ktz8866_init(ktz);
 
 	mutex_lock(&ktz8866_priv_lock);
 	priv = ktz;
 	mutex_unlock(&ktz8866_priv_lock);
 
-	dev_warn(&client->dev, "initialized\n");
+	dev_info(&client->dev, "initialized\n");
 
 	return 0;
+}
+
+static void ktz8866_shutdown(struct i2c_client *client)
+{
+	struct backlight_device *bd = i2c_get_clientdata(client);
+	struct ktz8866 *ktz;
+
+	if (!bd)
+		return;
+
+	ktz = bl_get_data(bd);
+	mutex_lock(&ktz->lock);
+	ktz8866_bias_power_off_locked(ktz);
+	mutex_unlock(&ktz->lock);
 }
 
 static void ktz8866_remove(struct i2c_client *client)
@@ -621,9 +650,6 @@ static void ktz8866_remove(struct i2c_client *client)
 	mutex_lock(&ktz->lock);
 	ktz8866_bias_power_off_locked(ktz);
 	mutex_unlock(&ktz->lock);
-
-	if (ktz->slave)
-		regmap_exit(ktz->slave->regmap);
 }
 
 static const struct i2c_device_id ktz8866_ids[] = {
@@ -648,6 +674,7 @@ static struct i2c_driver ktz8866_driver = {
 	},
 	.probe = ktz8866_probe,
 	.remove = ktz8866_remove,
+	.shutdown = ktz8866_shutdown,
 	.id_table = ktz8866_ids,
 };
 
